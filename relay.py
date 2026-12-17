@@ -15,6 +15,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -50,6 +51,18 @@ CREATE TABLE IF NOT EXISTS batches (
 
 class ValidationError(ValueError):
     """请求字段不合法。"""
+
+
+class InvalidGzipError(ValueError):
+    """请求体 gzip 数据损坏或不完整。"""
+
+
+class DecompressedTooLargeError(ValueError):
+    """gzip 解压后的请求体超过大小上限。"""
+
+
+class UnsupportedEncodingError(ValueError):
+    """不支持的 Content-Encoding。"""
 
 
 class AWError(RuntimeError):
@@ -126,6 +139,38 @@ def validate_batch(data: Any) -> tuple[str, str, list[dict[str, Any]]]:
         raise ValidationError("缺少 events 字段")
     events = validate_events(data["events"])
     return batch_id, device, events
+
+
+def decompress_gzip_limited(data: bytes, limit: int = MAX_BODY_BYTES) -> bytes:
+    """分块限制解压 gzip 请求体，输出超过 limit 时立即拒绝。"""
+    chunks: list[bytes] = []
+    total = 0
+    remaining = data
+    while remaining:
+        decompressor = zlib.decompressobj(wbits=31)
+        try:
+            chunk = decompressor.decompress(remaining, limit - total + 1)
+        except zlib.error as exc:
+            raise InvalidGzipError("gzip 数据非法") from exc
+        total += len(chunk)
+        if total > limit or decompressor.unconsumed_tail:
+            raise DecompressedTooLargeError("解压后请求体超过大小限制")
+        if not decompressor.eof:
+            raise InvalidGzipError("gzip 数据不完整")
+        chunks.append(chunk)
+        remaining = decompressor.unused_data
+    if not chunks:
+        raise InvalidGzipError("gzip 数据为空")
+    return b"".join(chunks)
+
+
+def decode_request_body(raw: bytes, content_encoding: str) -> bytes:
+    encoding = (content_encoding or "").strip().lower()
+    if not encoding:
+        return raw
+    if encoding != "gzip":
+        raise UnsupportedEncodingError("不支持的 Content-Encoding")
+    return decompress_gzip_limited(raw, MAX_BODY_BYTES)
 
 
 def convert_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -385,6 +430,17 @@ class RelayHandler(BaseHTTPRequestHandler):
                 return
             raw = self._read_body()
             if raw is None:
+                return
+            try:
+                raw = decode_request_body(raw, self.headers.get("Content-Encoding", ""))
+            except UnsupportedEncodingError:
+                self.send_json(415, {"ok": False, "error": "unsupported_content_encoding"})
+                return
+            except DecompressedTooLargeError:
+                self.send_json(413, {"ok": False, "error": "decompressed_payload_too_large"})
+                return
+            except InvalidGzipError:
+                self.send_json(400, {"ok": False, "error": "invalid_gzip"})
                 return
             try:
                 data = json.loads(raw.decode("utf-8"))

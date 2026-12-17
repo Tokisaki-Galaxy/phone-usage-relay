@@ -61,7 +61,16 @@ TOKEN 来自服务端环境变量 `PHONE_USAGE_TOKEN`，使用 `hmac.compare_dig
 
 ### POST /usage/events
 
-请求体为 JSON，最大 1 MB：
+手机 App 对大于等于 512 字节的 JSON 请求体会做 gzip 压缩，并带请求头 `Content-Encoding: gzip`；小请求保持明文。服务端同时兼容明文与 gzip。
+
+- 请求头 `Content-Encoding` 大小写不敏感，值两侧空白会被忽略；为空时按明文处理。
+- 原始请求体大小上限为 1 MB，压缩后的请求体也受同一上限约束，超限返回 `413` 与 `{"ok": false, "error": "payload_too_large"}`。
+- `Content-Encoding: gzip` 时使用 `zlib.decompressobj(wbits=31)` 按 1 MB 输出上限流式解压，解压后超过 1 MB 返回 `413` 与 `{"ok": false, "error": "decompressed_payload_too_large"}`。
+- gzip 数据损坏、不完整或为空返回 `400` 与 `{"ok": false, "error": "invalid_gzip"}`。
+- 其他未支持的 `Content-Encoding` 值返回 `415` 与 `{"ok": false, "error": "unsupported_content_encoding"}`。
+- 鉴权发生在读取与解压请求体之前，无 Token 或 Token 错误一律返回 `401`，不会为未授权请求消耗解压 CPU。
+
+请求体解压后为 JSON，最大 1 MB：
 
 ```json
 {
@@ -86,7 +95,7 @@ TOKEN 来自服务端环境变量 `PHONE_USAGE_TOKEN`，使用 `hmac.compare_dig
 - 每个事件必须是对象，`pkg` 为非空字符串，`app` 为字符串，`startMs` 与 `endMs` 为整数且不能是布尔值，`startMs >= 0`，`endMs > startMs`，时间必须可转换为合法的 UTC 时间。
 - 事件对象里的额外字段会被忽略转换，但随整批 `events` 原样保存在 SQLite 的 `payload` 字段中。
 
-JSON 解析失败或字段非法返回 `400`，响应体为 `{"ok": false, "error": "...", "detail": "..."}`。
+JSON 解析失败或字段非法返回 `400`，响应体为 `{"ok": false, "error": "...", "detail": "..."}`。完整状态码包括：`400` 非法 JSON、字段非法或非法 gzip，`401` 鉴权失败，`404` 路径不存在，`405` 方法不支持，`411` 缺少 Content-Length，`413` 压缩体或解压体超限，`415` 不支持的 Content-Encoding，`500` 内部错误，`502` ActivityWatch 导入失败。
 
 成功响应：
 
@@ -382,13 +391,13 @@ python -m unittest discover -s tests -v
 
 覆盖内容：
 
-- `relay.py`：`GET /health`，401 鉴权，400 各类非法字段，空事件，首次导入，时间与时长转换，短会话 0 秒处理，重复 `batchId` 幂等，ActivityWatch 返回 500 后重试成功且不重复写入，建桶 304 兼容，1 MB 请求体限制，路由与方法限制。
+- `relay.py`：`GET /health`，401 鉴权，400 各类非法字段，空事件，首次导入，时间与时长转换，短会话 0 秒处理，重复 `batchId` 幂等，ActivityWatch 返回 500 后重试成功且不重复写入，建桶 304 兼容，1 MB 请求体限制，路由与方法限制，gzip 正常导入，请求头大小写与空白兼容，gzip 与明文混合导入，无 Token 带 gzip 仍 401，非法 gzip 返回 400，不支持的 Content-Encoding 返回 415，压缩体超限与解压体超限返回 413，解压边界与多成员 gzip 限制。
 - `tools/aw_sync.py`：时间格式转换，state 读写与损坏保护，手机桶识别，首次运行初始化推送游标且不重推历史，本地手机桶不推送，拉取服务器手机桶全部事件，重复运行不重复插入，增量推送与增量拉取，推送失败保留游标，拉取失败保留水位，dry-run 不写数据与 state，桶类型冲突不推进游标。
 
-本次实现运行结果为 16 个测试全部通过：
+本次实现运行结果为 27 个测试全部通过：
 
 ```
-Ran 16 tests
+Ran 27 tests
 
 OK
 ```
@@ -401,6 +410,7 @@ OK
 - 拉取使用 24 小时时间回看窗口并配合服务器事件 id 去重。手机端迟到超过 24 小时才上传、且事件时间早于当前水位减 24 小时的历史事件会被漏拉；可以删除 state 中对应桶的 pull 记录重新全量拉取。
 - 拉取不使用 `limit` 参数。手机桶事件量很大时，单次 GET 响应会比较大，但去重与分批写入仍然正确。
 - `relay.py` 面向单进程部署。SQLite 主键保证已提交批次的幂等，进程内锁只覆盖同一进程的多线程；多实例共享同一数据库时需要额外部署层互斥。
+- 手机端对大于等于 512 字节的 JSON 使用 gzip 可以明显减少移动网络流量，服务端同时保留明文兼容，解压输出严格限制在 1 MB 以内。
 - SQLite `payload` 保存原始 `events` 数组，包含应用包名等使用记录。数据库文件应设置合适权限，且不要提交到版本库。
 - 协议上的具体化处理：`device` 限制为安全字符集；`app` 字段必须存在且为字符串；空 `events` 不落库；持续不足 1 秒的事件保留为 0 秒；创建桶时兼容 304、409，以及其他 3xx/4xx 后用 GET 确认桶已存在的响应；手机桶按 id 前缀或 client 为 `aw-watcher-android` 识别。
 - `relay.py` 与 `tools/aw_sync.py` 的 HTTP 客户端绕过环境变量代理，直接访问本地与内网 ActivityWatch 地址。

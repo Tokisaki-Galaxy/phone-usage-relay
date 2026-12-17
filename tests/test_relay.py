@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import sqlite3
@@ -45,9 +46,11 @@ class RelayTest(unittest.TestCase):
         self.aw.stop()
         self.tmp.cleanup()
 
-    def post(self, payload, token="secret-token", raw=None, path="/usage/events"):
+    def post(self, payload, token="secret-token", raw=None, path="/usage/events", extra_headers=None):
         data = raw if raw is not None else json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json"}
+        if extra_headers:
+            headers.update(extra_headers)
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
         request = urllib.request.Request(self.base + path, data=data, headers=headers, method="POST")
@@ -233,6 +236,169 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(headers.get("Content-Type"), "application/json; charset=utf-8")
         self.assertFalse(body["ok"])
 
+    def test_gzip_import(self):
+        payload = self.batch()
+        compressed = gzip.compress(json.dumps(payload).encode("utf-8"))
+        status, headers, body = self.post(
+            None,
+            raw=compressed,
+            extra_headers={"Content-Encoding": "gzip"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "application/json; charset=utf-8")
+        self.assertEqual(body, {"ok": True, "duplicate": False, "imported": 1})
+        events = self.aw.events["aw-watcher-android_ELS-AN10"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["data"], {"app": "com.tencent.mm", "title": "微信"})
+        self.assertEqual(events[0]["duration"], 60.0)
+        rows = self.db_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["aw_imported"], 1)
+        self.assertEqual(json.loads(rows[0]["payload"]), payload["events"])
+
+    def test_gzip_header_case_insensitive_and_whitespace(self):
+        payload = self.batch(batch_id="batch-header")
+        compressed = gzip.compress(json.dumps(payload).encode("utf-8"))
+        status, _, body = self.post(
+            None,
+            raw=compressed,
+            extra_headers={"Content-Encoding": "  GZip  "},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["imported"], 1)
+
+    def test_gzip_and_plaintext_mixed(self):
+        status, _, body = self.post(self.batch(batch_id="plain-1"))
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True, "duplicate": False, "imported": 1})
+
+        gzip_payload = self.batch(
+            batch_id="gzip-2",
+            events=[
+                {"pkg": "com.android.chrome", "app": "Chrome", "startMs": 1797354800000, "endMs": 1797354830000}
+            ],
+        )
+        compressed = gzip.compress(json.dumps(gzip_payload).encode("utf-8"))
+        status, _, body = self.post(
+            None,
+            raw=compressed,
+            extra_headers={"Content-Encoding": "gzip"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True, "duplicate": False, "imported": 1})
+
+        events = self.aw.events["aw-watcher-android_ELS-AN10"]
+        self.assertEqual(len(events), 2)
+        self.assertEqual([e["data"]["app"] for e in events], ["com.tencent.mm", "com.android.chrome"])
+        # 每批导入前都会尝试建桶，已存在时 AW 返回 304，桶保持唯一
+        self.assertIn("aw-watcher-android_ELS-AN10", self.aw.buckets)
+        self.assertEqual(self.aw.post_count("/api/0/buckets/aw-watcher-android_ELS-AN10"), 2)
+        self.assertEqual([row["batch_id"] for row in self.db_rows()], ["plain-1", "gzip-2"])
+
+    def test_gzip_without_token_returns_401(self):
+        compressed = gzip.compress(json.dumps(self.batch()).encode("utf-8"))
+        for token in (None, "wrong"):
+            status, headers, body = self.post(
+                None,
+                token=token,
+                raw=compressed,
+                extra_headers={"Content-Encoding": "gzip"},
+            )
+            self.assertEqual(status, 401)
+            self.assertEqual(headers.get("Content-Type"), "application/json; charset=utf-8")
+            self.assertFalse(body["ok"])
+        # 鉴权先于解压，未授权请求即使 gzip 非法也返回 401
+        status, _, _ = self.post(
+            None,
+            token=None,
+            raw=b"not-gzip",
+            extra_headers={"Content-Encoding": "gzip"},
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(self.aw.requests, [])
+        self.assertEqual(self.db_rows(), [])
+
+    def test_invalid_gzip_returns_400(self):
+        payload = json.dumps(self.batch()).encode("utf-8")
+        cases = [
+            b"not-gzip-data",
+            gzip.compress(payload)[:-5],
+            b"",
+        ]
+        for raw in cases:
+            with self.subTest(raw_len=len(raw)):
+                status, headers, body = self.post(
+                    None,
+                    raw=raw,
+                    extra_headers={"Content-Encoding": "gzip"},
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(headers.get("Content-Type"), "application/json; charset=utf-8")
+                self.assertEqual(body, {"ok": False, "error": "invalid_gzip"})
+        self.assertEqual(self.aw.requests, [])
+        self.assertEqual(self.db_rows(), [])
+
+    def test_unsupported_content_encoding_returns_415(self):
+        status, headers, body = self.post(
+            None,
+            raw=b"{}",
+            extra_headers={"Content-Encoding": "br"},
+        )
+        self.assertEqual(status, 415)
+        self.assertEqual(headers.get("Content-Type"), "application/json; charset=utf-8")
+        self.assertEqual(body, {"ok": False, "error": "unsupported_content_encoding"})
+        self.assertEqual(self.aw.requests, [])
+        self.assertEqual(self.db_rows(), [])
+
+    def test_compressed_raw_body_too_large(self):
+        raw = b"x" * (relay.MAX_BODY_BYTES + 1)
+        status, headers, body = self.post(
+            None,
+            raw=raw,
+            extra_headers={"Content-Encoding": "gzip"},
+        )
+        self.assertEqual(status, 413)
+        self.assertEqual(headers.get("Content-Type"), "application/json; charset=utf-8")
+        self.assertEqual(body, {"ok": False, "error": "payload_too_large"})
+        self.assertEqual(self.aw.requests, [])
+
+    def test_decompressed_body_too_large(self):
+        # 压缩后很小，解压后超过 1 MB，模拟压缩炸弹
+        compressed = gzip.compress(b" " * (relay.MAX_BODY_BYTES + 1))
+        self.assertLess(len(compressed), 4096)
+        status, headers, body = self.post(
+            None,
+            raw=compressed,
+            extra_headers={"Content-Encoding": "gzip"},
+        )
+        self.assertEqual(status, 413)
+        self.assertEqual(headers.get("Content-Type"), "application/json; charset=utf-8")
+        self.assertEqual(body, {"ok": False, "error": "decompressed_payload_too_large"})
+        self.assertEqual(self.aw.requests, [])
+        self.assertEqual(self.db_rows(), [])
+
+    def test_gzip_invalid_json_and_invalid_batch(self):
+        compressed = gzip.compress(b"{broken")
+        status, _, body = self.post(
+            None,
+            raw=compressed,
+            extra_headers={"Content-Encoding": "gzip"},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body, {"ok": False, "error": "invalid_json"})
+
+        bad_batch = {"batchId": "b", "device": "ELS-AN10", "events": [{"pkg": "", "app": "x", "startMs": 1, "endMs": 2}]}
+        compressed = gzip.compress(json.dumps(bad_batch).encode("utf-8"))
+        status, _, body = self.post(
+            None,
+            raw=compressed,
+            extra_headers={"Content-Encoding": "gzip"},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"], "invalid_request")
+        self.assertEqual(self.aw.requests, [])
+        self.assertEqual(self.db_rows(), [])
+
     def test_routes_and_methods(self):
         status, _, body = self.get("/nope")
         self.assertEqual(status, 404)
@@ -246,6 +412,33 @@ class RelayTest(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             self.assertEqual(exc.code, 405)
             self.assertEqual(json.loads(exc.read())["ok"], False)
+
+
+class GzipDecodeTest(unittest.TestCase):
+    def test_decompress_limit_boundary(self):
+        limit = 64
+        exact = b"a" * limit
+        self.assertEqual(relay.decompress_gzip_limited(gzip.compress(exact), limit), exact)
+        with self.assertRaises(relay.DecompressedTooLargeError):
+            relay.decompress_gzip_limited(gzip.compress(exact + b"b"), limit)
+        # 多成员 gzip 累计输出同样受限
+        two_members = gzip.compress(b"a" * 40) + gzip.compress(b"b" * 25)
+        with self.assertRaises(relay.DecompressedTooLargeError):
+            relay.decompress_gzip_limited(two_members, limit)
+        self.assertEqual(
+            relay.decompress_gzip_limited(gzip.compress(b"a" * 20) + gzip.compress(b"b" * 20), limit),
+            b"a" * 20 + b"b" * 20,
+        )
+
+    def test_decode_request_body_encodings(self):
+        raw = b'{"ok":true}'
+        self.assertEqual(relay.decode_request_body(raw, ""), raw)
+        self.assertEqual(relay.decode_request_body(raw, "   "), raw)
+        self.assertEqual(relay.decode_request_body(gzip.compress(raw), " GZIP "), raw)
+        with self.assertRaises(relay.UnsupportedEncodingError):
+            relay.decode_request_body(raw, "br")
+        with self.assertRaises(relay.InvalidGzipError):
+            relay.decode_request_body(b"bad", "gzip")
 
 
 class ConvertTest(unittest.TestCase):
